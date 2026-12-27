@@ -17,7 +17,8 @@ permissions:
 
 concurrency:
   group: bbrv3-kernel-build
-  cancel-in-progress: true
+  # 定时检查排在正在运行的发布后面，避免只发出部分架构的包。
+  cancel-in-progress: false
 
 jobs:
   preflight:
@@ -26,8 +27,19 @@ jobs:
       kernel_version: ${{ steps.plan.outputs.kernel_version }}
       raw_kernel_version: ${{ steps.plan.outputs.raw_kernel_version }}
       short_kernel_version: ${{ steps.plan.outputs.short_kernel_version }}
+      kernel_commit: ${{ steps.plan.outputs.kernel_commit }}
       build_needed: ${{ steps.plan.outputs.build_needed }}
     steps:
+      - name: 检出代码
+        uses: actions/checkout@v5
+
+      - name: 脚本回归检查
+        run: |
+          bash tests/test-kernel-source.sh
+          bash tests/test-installer.sh
+          bash tests/test-cloud-config.sh
+          bash tests/test-config-baseline.sh
+
       - name: 检查最新内核和已发布版本
         id: plan
         run: |
@@ -55,6 +67,8 @@ jobs:
             exit 1
           fi
 
+          kernel_commit=$(bash scripts/kernel-source.sh resolve "$version")
+          echo "kernel_commit=$kernel_commit" >> "$GITHUB_OUTPUT"
           echo "raw_kernel_version=$raw_version" >> "$GITHUB_OUTPUT"
           echo "kernel_version=$version" >> "$GITHUB_OUTPUT"
           echo "short_kernel_version=$short_version" >> "$GITHUB_OUTPUT"
@@ -88,8 +102,8 @@ jobs:
       - name: 删除旧的工作流运行记录
         uses: Mattraks/delete-workflow-runs@main
         with:
-          retain_days: 0
-          keep_minimum_runs: 0
+          retain_days: 14
+          keep_minimum_runs: 10
 
   build:
     needs: [preflight, cleanup]
@@ -99,7 +113,7 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runs_on: ubuntu-latest
+            runs_on: ubuntu-24.04
             profile: standard
             profile_name: BBRv3
             release_suffix: "-debian"
@@ -111,14 +125,24 @@ jobs:
             release_suffix: "-debian"
             localversion: -joeyblog-jacka1ltman-bbrv3
     runs-on: ${{ matrix.runs_on }}
+    # 在最低支持的 Debian 上同时编译内核和 headers 工具，避免继承宿主的 ISA 和 glibc。
+    container: debian:bookworm
+    defaults:
+      run:
+        shell: bash
     env:
+      DEBIAN_FRONTEND: noninteractive
       ARCH: ${{ matrix.arch }}
       KERNEL_VERSION: ${{ needs.preflight.outputs.kernel_version }}
       SHORT_KERNEL_VERSION: ${{ needs.preflight.outputs.short_kernel_version }}
-      CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
-      CCACHE_NOHASHDIR: "true"
-      CCACHE_NOHARDLINK: "true"
+      KBUILD_BUILD_USER: jacka1ltman
+      KBUILD_BUILD_HOST: actions-bbr-v3-zram
     steps:
+      - name: 准备 GitHub 客户端
+        run: |
+          apt-get -o Acquire::Retries=3 update
+          apt-get install -y --no-install-recommends ca-certificates git gh
+
       - name: 检查是否已发布
         id: check_release
         run: |
@@ -133,18 +157,22 @@ jobs:
 
       - name: 检出代码
         if: env.BUILD_NEEDED == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: 安装依赖项
         if: env.BUILD_NEEDED == 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            git build-essential \
-            libncurses-dev libssl-dev libelf-dev \
-            bison bc flex rsync debhelper \
+          apt-get install -y --no-install-recommends \
+            build-essential python3 pkg-config openssl \
+            libncurses-dev libssl-dev libelf-dev libdw-dev \
+            bison bc flex gawk rsync debhelper \
             dpkg-dev fakeroot kmod cpio dwarves \
-            libdw-dev lz4 zstd xz-utils curl jq quilt
+            lz4 zstd xz-utils curl jq
+          if [[ "$ARCH" == x86_64 ]]; then
+            apt-get install -y --no-install-recommends qemu-system-x86 busybox-static
+          fi
+          gcc --version
+          getconf GNU_LIBC_VERSION
 
       - name: 创建源码目录
         if: env.BUILD_NEEDED == 'true'
@@ -154,9 +182,8 @@ jobs:
         if: env.BUILD_NEEDED == 'true'
         working-directory: ./kernel
         run: |
-          branch=$(echo "${{ env.KERNEL_VERSION }}" | grep -oP '^\d+\.\d+')
-          git clone --depth=1 --branch linux-$branch.y \
-            https://github.com/gregkh/linux.git linux
+          bash "$GITHUB_WORKSPACE/scripts/kernel-source.sh" checkout \
+            "$KERNEL_VERSION" linux "${{ needs.preflight.outputs.kernel_commit }}"
 
       - name: 应用 BBRv3 补丁
         if: env.BUILD_NEEDED == 'true'
@@ -238,16 +265,7 @@ jobs:
           done < "./Linux-Tachyon/patch_list.txt"
 
           echo "All patches applied successfully."
-
-      - name: 更新 Makefile 中的版本号
-        if: env.BUILD_NEEDED == 'true'
-        working-directory: ./kernel/linux
-        run: |
-          IFS='.' read -r v p s <<< "${{ env.KERNEL_VERSION }}"
-          sed -i "s/^VERSION *=.*/VERSION = $v/" Makefile
-          sed -i "s/^PATCHLEVEL *=.*/PATCHLEVEL = $p/" Makefile
-          sed -i "s/^SUBLEVEL *=.*/SUBLEVEL = $s/" Makefile
-
+          
       - name: 准备 .config 并禁用证书检查
         if: env.BUILD_NEEDED == 'true'
         timeout-minutes: 8
@@ -262,6 +280,17 @@ jobs:
           name: config-${{ matrix.arch }}-${{ matrix.profile }}-${{ env.KERNEL_VERSION }}
           path: ./build-configs/${{ matrix.arch }}*.config
 
+      - name: 编译 BBRv3 和相关 TCP 对象
+        if: env.BUILD_NEEDED == 'true'
+        working-directory: ./kernel/linux
+        run: |
+          make ARCH="$ARCH" -j"$(nproc)" net/ipv4/tcp{,_bbr,_cong,_input,_minisocks,_output,_timer}.o
+
+      - name: 准备 DKMS headers 配置
+        if: env.BUILD_NEEDED == 'true'
+        working-directory: ./kernel/linux
+        run: bash "$GITHUB_WORKSPACE/scripts/prepare-kernel-packaging.sh"
+
       - name: 构建内核 Debian 包
         if: env.BUILD_NEEDED == 'true'
         working-directory: ./kernel/linux
@@ -275,7 +304,7 @@ jobs:
             make bindeb-pkg -j$(nproc) LOCALVERSION=${{ matrix.localversion }} KDEB_COMPRESS=gzip skipdbg=true
           fi
 
-      - name: 检查 deb 包
+      - name: 检查 deb 包并用 headers 编译外部模块
         if: env.BUILD_NEEDED == 'true'
         run: |
           if find ./kernel -maxdepth 1 \( -name '*-dbg*.deb' -o -name '*-dbgsym*.deb' \) | grep -q .; then
@@ -284,6 +313,16 @@ jobs:
             exit 1
           fi
           find ./kernel -maxdepth 1 -name 'linux-*.deb' -print | sort
+          bash tests/test-kernel-headers.sh ./kernel/linux-headers-*.deb ./kernel/linux/.config
+
+      - name: 在 Ivy Bridge 上启动并验证 BBRv3
+        if: env.BUILD_NEEDED == 'true' && matrix.arch == 'x86_64'
+        run: |
+          image=$(mktemp)
+          trap 'rm -f "$image"' EXIT
+          release=$(cat ./kernel/linux/include/config/kernel.release)
+          dpkg-deb --fsys-tarfile ./kernel/linux-image-*.deb | tar -xOf - "./boot/vmlinuz-$release" > "$image"
+          bash tests/test-x86-boot.sh "$image"
 
       - name: 发布前复查是否已发布
         if: env.BUILD_NEEDED == 'true'
@@ -329,7 +368,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: 检出代码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: 下载本轮最终配置
         uses: actions/download-artifact@v4
@@ -348,32 +387,4 @@ jobs:
           merge-multiple: true
 
       - name: 回写配置基线
-        run: |
-          set -euxo pipefail
-          if [ ! -d ./publish-markers ] || ! find ./publish-markers -type f | grep -q .; then
-            echo "No published architectures found; skipping baseline update."
-            exit 0
-          fi
-
-          if [ ! -f ./generated-configs/x86_64.config ] && [ ! -f ./generated-configs/arm64.config ]; then
-            echo "No generated configs found; nothing to update."
-            exit 0
-          fi
-
-          if [ -f ./publish-markers/x86_64-standard ] && [ -f ./generated-configs/x86_64.config ]; then
-            cp ./generated-configs/x86_64.config ./x86-64.config
-          fi
-          if [ -f ./publish-markers/arm64-standard ] && [ -f ./generated-configs/arm64.config ]; then
-            cp ./generated-configs/arm64.config ./arm64.config
-          fi
-
-          if git diff --quiet -- x86-64.config arm64.config; then
-            echo "Generated configs match current baselines."
-            exit 0
-          fi
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add x86-64.config arm64.config
-          git commit -m "Refresh generated kernel config baselines [skip ci]"
-          git push
+        run: bash scripts/update-config-baseline.sh
